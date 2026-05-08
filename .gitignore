@@ -1,10 +1,12 @@
 # --- Entorno Virtual ---
-*rag_venv/
+rag_venv/
+.venv/
 
 # --- Base de Datos (Qdrant) ---
 qdrant_storage/
 
 vector_service/db/
+vector_service/snapshots/
 *.sqlite3
 
 # --- Documentos y Temporales ---
@@ -13,11 +15,15 @@ vector_service/db/
 !utilidades\requirements.txt
 *.md
 /tmp/
+.tmp/
+tmp/
 data/
 uploads/
 
 # --- Logs y Sistema ---
 *.log
+__pycache__/
+*.pyc
 .DS_Store
 .vscode/
 .idea/

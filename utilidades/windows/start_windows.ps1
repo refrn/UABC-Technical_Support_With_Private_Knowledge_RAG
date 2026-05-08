@@ -1,8 +1,28 @@
-$PROJECT_DIR = Resolve-Path (Join-Path $PSScriptRoot "..\..")
+$PROJECT_DIR = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $VENV_PATH   = Join-Path $PROJECT_DIR "rag_venv\Scripts\Activate.ps1"
 $LOG_DIR     = Join-Path $PROJECT_DIR "utilidades\logs"
 $REQ_FILE    = Join-Path $PROJECT_DIR "utilidades\requirements.txt"
 $DOCS_PATH   = Join-Path $PROJECT_DIR "docs" 
+$SNAPSHOT_PATH = Join-Path $PROJECT_DIR "vector_service\snapshots\docs.snapshot"
+$RESTORE_SNAPSHOT_SCRIPT = Join-Path $PROJECT_DIR "utilidades\windows\restore_qdrant_snapshot.ps1"
+$PYTHON312   = Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"
+$OLLAMA_DIR  = Join-Path $env:LOCALAPPDATA "Programs\Ollama"
+$OLLAMA_EXE  = Join-Path $OLLAMA_DIR "ollama.exe"
+$DOCKER_DIR  = Join-Path $env:ProgramFiles "Docker\Docker\resources\bin"
+
+if ((Test-Path $OLLAMA_EXE) -and (($env:Path -split ";") -notcontains $OLLAMA_DIR)) {
+    $env:Path = $env:Path.TrimEnd(";") + ";$OLLAMA_DIR"
+}
+
+if ((Test-Path (Join-Path $DOCKER_DIR "docker.exe")) -and (($env:Path -split ";") -notcontains $DOCKER_DIR)) {
+    $env:Path = $env:Path.TrimEnd(";") + ";$DOCKER_DIR"
+}
+
+$LOCAL_TEMP = Join-Path $PROJECT_DIR ".tmp"
+if (-not (Test-Path $LOCAL_TEMP)) { New-Item -ItemType Directory -Path $LOCAL_TEMP | Out-Null }
+$env:TEMP = $LOCAL_TEMP
+$env:TMP = $LOCAL_TEMP
+$env:TMPDIR = $LOCAL_TEMP
 
 if (-not (Test-Path $LOG_DIR)) { New-Item -ItemType Directory -Path $LOG_DIR | Out-Null }
 
@@ -15,17 +35,73 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
 
 if (-not (Test-Path $VENV_PATH)) {
     Write-Host "  Creando entorno virtual..." -ForegroundColor Yellow
+    if (-not (Test-Path $PYTHON312)) {
+        Write-Host "  [!] Python 3.12 no encontrado en $PYTHON312" -ForegroundColor Red
+        Write-Host "      Instala Python 3.12 y vuelve a ejecutar este script." -ForegroundColor Red
+        exit 1
+    }
     Set-Location $PROJECT_DIR
-    python -m venv rag_venv
+    & "$PYTHON312" -m venv rag_venv
 }
 & "$VENV_PATH"
 Write-Host "  Verificando dependencias..."
-pip install -r "$REQ_FILE" --quiet
+python -m pip install -r "$REQ_FILE" --quiet
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "  [!] No se pudieron instalar las dependencias Python." -ForegroundColor Red
+    exit 1
+}
+
+Write-Host "`nVerificando Ollama..."
+if (-not (Test-Path $OLLAMA_EXE)) {
+    Write-Host "  [!] Ollama no encontrado. Instala Ollama desde https://ollama.com/download" -ForegroundColor Red
+    exit 1
+}
+
+Write-Host "Iniciando Ollama..."
+try {
+    Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 2 | Out-Null
+    Write-Host "  Ollama ya esta corriendo"
+} catch {
+    Start-Process "$OLLAMA_EXE" -ArgumentList "serve" -WindowStyle Hidden
+    Start-Sleep -Seconds 3
+}
+
+$models = & "$OLLAMA_EXE" list
+if ($models -notmatch "(?m)^gemma2:2b\s") {
+    Write-Host "  Descargando gemma2:2b..."
+    & "$OLLAMA_EXE" pull gemma2:2b
+} else {
+    Write-Host "  gemma2:2b ya esta disponible"
+}
 
 Write-Host "`nLevantando Qdrant..."
 Set-Location $PROJECT_DIR
-docker compose up -d --force-recreate
+docker compose up -d
 Start-Sleep -Seconds 5
+
+Write-Host "`nVerificando vectores en Qdrant..."
+$existingPoints = 0
+try {
+    $qdrantInfo = Invoke-RestMethod -Uri "http://127.0.0.1:6333/collections/docs" -TimeoutSec 5
+    $existingPoints = [int]$qdrantInfo.result.points_count
+} catch {
+    $existingPoints = 0
+}
+
+$shouldIngestDocs = $false
+if ($existingPoints -gt 0) {
+    Write-Host "  Qdrant ya contiene $existingPoints vectores; se omite restauracion e ingesta." -ForegroundColor Cyan
+} elseif (Test-Path $SNAPSHOT_PATH) {
+    Write-Host "  Qdrant esta vacio. Restaurando snapshot preprocesado..."
+    & "$RESTORE_SNAPSHOT_SCRIPT"
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "  [!] No se pudo restaurar el snapshot preprocesado." -ForegroundColor Red
+        exit 1
+    }
+} else {
+    Write-Host "  [!] No hay snapshot preprocesado. Se intentara ingestar docs/ despues de iniciar servicios." -ForegroundColor Yellow
+    $shouldIngestDocs = $true
+}
 
 $services = @(
     @{ name = "vector_service"; port = 5001 },
@@ -65,17 +141,21 @@ for ($i = 1; $i -le $maxRetries; $i++) {
     }
 }
 
-Write-Host "`nIngestando documentos de $DOCS_PATH..."
-if (Test-Path $DOCS_PATH) {
-    Get-ChildItem -Path $DOCS_PATH -File | ForEach-Object {
-        if (".txt", ".md", ".pdf" -contains $_.Extension.ToLower()) {
-            # Usamos curl.exe nativo para evitar bloqueos de Invoke-RestMethod en archivos
-            $result = curl.exe -s -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:5000/ingest -F "file=@$($_.FullName)"
-            Write-Host "  [$result] $($_.Name)"
-        }
+if ($shouldIngestDocs -and (Test-Path $DOCS_PATH)) {
+    Write-Host "`nIngestando documentos de $DOCS_PATH..."
+    $docFiles = Get-ChildItem -Path $DOCS_PATH -File -Recurse | Where-Object { ".txt", ".md", ".pdf" -contains $_.Extension.ToLower() }
+    if (-not $docFiles) {
+        Write-Host "  [!] No hay documentos .txt, .md o .pdf para ingestar." -ForegroundColor Yellow
     }
-} else {
-    Write-Host "  [!] Carpeta $DOCS_PATH no encontrada." -ForegroundColor Yellow
+    $docFiles | ForEach-Object {
+        # Usamos curl.exe nativo para evitar bloqueos de Invoke-RestMethod en archivos
+        $result = curl.exe -s -o NUL -w "%{http_code}" -X POST http://127.0.0.1:5000/ingest -F "file=@$($_.FullName)"
+        Write-Host "  [$result] $($_.Name)"
+    }
+} elseif ($shouldIngestDocs) {
+    New-Item -ItemType Directory -Path $DOCS_PATH | Out-Null
+    Write-Host "  [!] Carpeta docs no existia; fue creada en $DOCS_PATH" -ForegroundColor Yellow
+    Write-Host "      Agrega archivos .txt, .md o .pdf ahi y vuelve a ejecutar el script." -ForegroundColor Yellow
 }
 
 Write-Host "`n===================================================="

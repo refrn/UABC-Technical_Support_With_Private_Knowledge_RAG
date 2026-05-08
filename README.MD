@@ -36,6 +36,7 @@ Descarga e instala el `.exe` desde: https://ollama.com/download
 ```bash
 git clone https://github.com/MonsterBlock10/UABC-Technical_Support_With_Private_Knowledge_RAG.git
 cd UABC-Technical_Support_With_Private_Knowledge_RAG
+git lfs pull
 ```
 
 ### 2. Crear el entorno virtual
@@ -95,7 +96,7 @@ ollama pull qwen2.5:14b
 
 ### Iniciar el sistema
 
-El script levanta automáticamente Ollama, Qdrant, los 3 servicios Flask, ingesta los documentos de `docs/` y abre un loop interactivo de preguntas.
+El script levanta automáticamente Ollama, Qdrant y los 3 servicios Flask. En Windows, si la colección `docs` de Qdrant está vacía, restaura primero el snapshot preprocesado de `vector_service/snapshots/docs.snapshot`; si no existe el snapshot, ingesta los documentos de `docs/`.
 
 **Linux (Pop!_OS):**
 ```bash
@@ -203,6 +204,26 @@ docker compose down
 ```
 
 Dashboard web disponible en: `http://localhost:6333/dashboard`
+
+### Snapshot preprocesado
+
+El sistema puede restaurar un snapshot de Qdrant con los vectores ya generados para la colección `docs`. Este archivo no se versiona en Git por su tamaño; debe proporcionarse por separado y colocarse en:
+
+```text
+vector_service/snapshots/docs.snapshot
+```
+
+Para regenerarlo después de cambiar los documentos:
+
+```powershell
+.\utilidades\windows\export_qdrant_snapshot.ps1
+```
+
+Para restaurarlo manualmente:
+
+```powershell
+.\utilidades\windows\restore_qdrant_snapshot.ps1
+```
 
 ---
 

@@ -13,9 +13,10 @@ QDRANT_HOST = os.getenv("QDRANT_HOST", "127.0.0.1")
 QDRANT_PORT = int(os.getenv("QDRANT_PORT", 6333))
 COLLECTION_NAME = "docs"
 VECTOR_SIZE = 384  # dimensiones de all-MiniLM-L6-v2
+BATCH_SIZE = 64
 
 # Inicialización del cliente con un timeout de seguridad
-client = QdrantClient(host=QDRANT_HOST, port=QDRANT_PORT, timeout=10)
+client = QdrantClient(host=QDRANT_HOST, port=QDRANT_PORT, timeout=60)
 
 
 def ensure_collection():
@@ -60,7 +61,11 @@ def index():
         for chunk, embedding in zip(chunks, embeddings)
     ]
 
-    client.upsert(collection_name=COLLECTION_NAME, points=points)
+    for start in range(0, len(points), BATCH_SIZE):
+        client.upsert(
+            collection_name=COLLECTION_NAME,
+            points=points[start:start + BATCH_SIZE]
+        )
 
     return jsonify({
         "status": "ok",
